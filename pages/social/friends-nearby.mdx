@@ -1,0 +1,373 @@
+---
+title: "Friends Nearby"
+description: "Mutual follows share a coarse area through end-to-end encrypted gift wraps. Each device decides on its own whether a friend is close."
+---
+
+# Friends Nearby
+
+Friends Nearby tells you when a mutual follow is in the same country, city or neighborhood as
+you. Each friend sees only the level of detail you choose for them. Areas travel end-to-end
+encrypted over a Nostr relay, the comparison runs on the receiving device, and the alert is a
+local notification. No Superhero server, push service or relay ever sees an area.
+
+This page describes protocol version 1. The mobile app implements it first, and the web app
+will follow the same rules. Test vectors are published next to this page, so that any client
+can check its implementation against them.
+
+## What it is built on
+
+| Piece | Value |
+| --- | --- |
+| Friends | Mutual follows: you follow them and they follow you |
+| Friend list | `GET /api/social-graph/mutual`, verified on chain before use |
+| Friend key | The Nostr key from the friend's `AddressLink` `nostr` link, verified on chain and pinned |
+| Areas | Country (ISO 3166-1 alpha-2), S2 cell level 9 ("city"), S2 cell level 12 ("neighborhood") |
+| Encryption | NIP-59 gift wrap (kind 1059) carrying a NIP-44 v2 sealed rumor |
+| Expiry | NIP-40 `expiration` tag on every wrap |
+| Rumor kinds | 24140 card, 24141 settings, 24142 notified |
+| Relay | Serves kind 1059 only to its recipient, after NIP-42 AUTH |
+| Test vectors | [`/specs/nearby/v1/vectors.json`](/specs/nearby/v1/vectors.json) |
+
+## Levels
+
+You choose a default level plus optional per-friend overrides. A card carries only the fields
+up to the level it is sent at, so a friend set to `city` never receives your neighborhood,
+even in encrypted form.
+
+| Level | Card fields | Roughly |
+| --- | --- | --- |
+| `off` | none | Nothing is shared |
+| `country` | `country` | The country |
+| `city` | `country`, `city` | An S2 level 9 cell, about 324 km² |
+| `neighborhood` | `country`, `city`, `neighborhood` | An S2 level 12 cell, about 5 km² |
+
+Cells are written as canonical S2 tokens: lowercase hex with trailing zeros removed, at exactly
+the stated level (for example `47a84c` and `47a84e1` in central Berlin). A neighborhood's parent
+at level 9 must be the card's city.
+
+A fix can only support the detail its accuracy allows. The device cuts its own area to the
+finest level its accuracy radius supports before anything else happens:
+
+| Accuracy radius | Finest level |
+| --- | --- |
+| up to 1,000 m | `neighborhood` |
+| up to 20,000 m | `city` |
+| larger, or unknown | `country` |
+
+Coordinates never leave the device. The country code must come from data on the device: a
+geocoding service would learn the exact position the protocol exists to hide. The same applies
+when you show a friend's area. Show the match level ("in your city"), or name the place from
+offline data. Never send a friend's cell to a lookup service.
+
+The country is the code of the territory that contains the fix, not of the state that governs
+it: Réunion is `RE`, Hong Kong `HK`, Greenland `GL`. Otherwise a friend 9,000 km away would be
+"in your country". Both sides must draw the same borders. The reference is
+[country-coder](https://github.com/rapideditor/country-coder)
+`iso1A2Code([lng, lat], { level: 'territory' })`. A fix in no territory, such as the open sea,
+gives no area, and nothing is sent.
+
+## Messages
+
+Every message is a NIP-59 rumor: an unsigned event with an `id`, `tags` empty and `content`
+holding compact JSON. Receivers ignore keys they do
+not know. A message with `v` greater than 1 is reported as unsupported and skipped, and any
+other `v` is invalid.
+
+### Card (kind 24140)
+
+```json
+{
+  "v": 1,
+  "seq": 1780000000000,
+  "valid_until": 1780043200,
+  "level": "neighborhood",
+  "country": "DE",
+  "city": "47a84c",
+  "neighborhood": "47a84e1",
+  "pad": "000…"
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `seq` | Positive integer, milliseconds. See [ordering](#ordering-seq) |
+| `valid_until` | Unix seconds, 12 hours after sending. Also the wrap's `expiration` |
+| `level` | One of the four levels |
+| `country`, `city`, `neighborhood` | Present exactly when the level includes them, never otherwise |
+| `pad` | `0` characters, see [padding](#padding) |
+
+A receiver rejects a card when:
+
+- a field is missing for its level or present above it;
+- the country is not two uppercase letters;
+- a token is not canonical or not at its level;
+- the neighborhood is outside the city;
+- `seq` is more than one hour ahead of the receiver's clock;
+- `valid_until` is more than 13 hours ahead.
+
+A card whose `valid_until` has passed is expired. An `off` card has no area fields. It replaces
+a friend's live card when you stop sharing with them.
+
+### Settings (kind 24141)
+
+```json
+{
+  "v": 1,
+  "seq": 1780000000000,
+  "enabled": true,
+  "default_level": "country",
+  "levels": { "ak_2mHvz…": "neighborhood", "ak_ncZy2…": "off" },
+  "pad": "000…"
+}
+```
+
+`levels` maps an æternity address to that friend's override, sorted by address. A friend's
+level is `off` when `enabled` is false, and otherwise their override or the default. Settings are
+only ever sent to your own key. A receiver ignores settings sealed by anyone else.
+
+### Notified (kind 24142)
+
+```json
+{
+  "v": 1,
+  "seq": 1780000000000,
+  "friend": "ak_ncZy2…",
+  "card_seq": 1779999995000,
+  "level": "city",
+  "pad": "000…"
+}
+```
+
+One of your devices sends this to your own key when it shows a notification, so your other
+devices stay quiet. `level` is never `off`. As with settings, a receiver ignores one sealed by
+anyone else.
+
+### Padding
+
+The relay sees only ciphertext lengths, and the length of an unpadded card would reveal its
+level. The `pad` field fixes the size: the UTF-8 length of the whole serialised rumor (compact
+JSON, as `JSON.stringify` writes it) is exactly 512 bytes for cards and notified records. For
+settings, it is the smallest multiple of 512 that fits. A card that cannot fit is a bug, so the
+sender fails rather than send it. A 512-byte rumor makes every wrap the same size, whatever
+its level or kind.
+
+### Ordering (seq)
+
+`seq` is one counter for every message from an account, across all of its devices:
+
+```text
+seq = max(now_ms, highest_seq_seen_from_own_key + 1)
+```
+
+It follows the clock, but it never repeats or goes backwards when two devices publish in the
+same millisecond or one clock lags. All messages in one sending round share a seq. A receiver
+keeps a friend's card only when its `seq` is higher than the last one stored for that friend,
+and the same rule applies to settings.
+
+## Wrapping
+
+Each message is sealed, then wrapped, exactly as NIP-59 describes:
+
+| Layer | Kind | Signed by | `created_at` | Tags | Content |
+| --- | --- | --- | --- | --- | --- |
+| Seal | 13 | Sender | now minus a random 0 to 2 days | none | NIP-44 of the rumor JSON, sender to recipient |
+| Wrap | 1059 | A fresh one-time key | now minus a random 0 to 2 days | `p` recipient, `expiration` | NIP-44 of the seal JSON, one-time key to recipient |
+
+| Message | Wrap `expiration` |
+| --- | --- |
+| Card | The card's `valid_until` (12 hours) |
+| Settings | 90 days; resend after 45 days |
+| Notified | 7 days |
+
+### Opening a wrap
+
+A receiver applies these checks in order and stops at the first failure. The names in
+brackets match the test vectors.
+
+1. The wrap has exactly one `p` tag, and it is our key (`not-for-me`).
+2. The wrap is kind 1059 with a valid id and signature (`bad-wrap`).
+3. Its content decrypts to a kind 13 event with a valid id and signature (`bad-seal`).
+4. The seal decrypts to a well-formed rumor whose id is its event hash (`bad-rumor`).
+5. The rumor's `pubkey` equals the seal's signer (`impersonation`). Without this check,
+   anyone could seal a rumor that names your friend as its author.
+6. The rumor kind is 24140, 24141 or 24142 (`unknown-kind`). Settings and notified records
+   must come from our own key (`not-self`).
+7. The payload passes the rules above (`invalid`, `unsupported`, `expired`).
+
+The sender is the seal's signer. A card counts only if that key is a pinned friend's key or
+our own (a self copy), and its `seq` is newer than the stored one.
+
+## Friends and their keys
+
+`GET /api/social-graph/mutual?address=ak_…&cursor=&limit=` pages through mutual follows that
+have no block in either direction, with up to 100 per page:
+
+```json
+{
+  "items": [
+    { "address": "ak_…", "public_name": "…", "profile": { }, "nostr_pubkey": "a1b2…" }
+  ],
+  "next_cursor": "…"
+}
+```
+
+`nostr_pubkey` is the friend's linked Nostr key as 64 lowercase hex characters, or `null` if they
+have not linked one. The list is an indexer copy of public chain data. An API that lied could
+add a stranger or swap a key, so a client must check both on chain before it encrypts anything:
+
+- `SocialContract.get_relationship(me, friend)` must show both follows and neither block;
+- `AddressLink.get_link(friend, "nostr")` must return the same key.
+
+Pin each verified key. Cards from any other key do not count. A key change takes effect only
+once the contract shows the new link.
+
+## Sending
+
+A device sends a round when it gets a fix while sharing is on, and when one of these holds:
+
+- No copy of our area exists yet.
+- The area differs from the newest copy any of our devices sent.
+- The newest copy is 6 hours old or more.
+
+One exception keeps a precise device from being overruled by a less precise one. A coarser
+fix that agrees with a finer copy younger than one hour does not replace it. For example, a
+city-level fix inside the neighborhood a phone sent 20 minutes ago is not sent. A coarse fix
+in a different city is sent.
+
+A round is:
+
+1. A **self copy**: a card to our own key with the full area at our precision. It is how our
+   other devices learn our newest area and the highest seq.
+2. A **card for each friend**, cut to that friend's level. Friends at `off` get nothing.
+
+Two events also send cards between rounds:
+
+- **Settings change.** The device that changed them sends the new settings to its own key. Every
+  friend the change moved to `off` gets an `off` card at once: their current card would otherwise
+  keep showing an area for up to 12 hours. Every other friend gets a card at their new level, so
+  a coarser level takes effect at once too. Only the difference between the old and new settings
+  decides who gets an `off` card, because no device knows what the others sent.
+- **New friend.** A friend verified for the first time, or whose key changed, gets a card at
+  once. The next round can be up to 6 hours away.
+
+These cards come from our newest area, and none are sent once it is 12 hours old. Each gets a
+new `seq` but keeps the area's expiry: its time plus 12 hours, so a card never outlives the area
+it shows. `off` cards expire 12 hours after sending. A device that has not yet received any
+settings sends no cards.
+
+Publish on a connection that never sends AUTH, separate from the one that reads. The wrap's
+one-time key hides the sender only while the relay can't tie the connection to a logged-in key.
+
+## Receiving
+
+Subscribe to `{ "kinds": [1059], "#p": [me], "since": last_sync - 172800 }`. Wraps are backdated
+by up to two days, so `since` reaches back that far. In each batch, apply self copies (settings,
+notified records, our own cards) before friends' cards.
+
+A relay may return fewer events than `limit` asks for, so page back with `until` set to the
+oldest `created_at` seen, until a page adds nothing new. A read that never reaches EOSE, or that
+the relay closes, is a failure and not an empty inbox. Keep `last_sync` where it was, or the
+next sync skips what the relay still holds.
+
+### Matching
+
+Our own area is the newest of our own fix and our self copies. Once it is 12 hours old it
+matches nothing. A friend's card is compared with it, finest level first:
+
+| Match | When |
+| --- | --- |
+| `neighborhood` | Both have a neighborhood, and the cells are the same or neighbors |
+| `city` | Both have a city, and the cells are the same or neighbors |
+| `country` | Both have a country, and the codes are equal |
+| `none` | Otherwise, or when the card is expired or `off` |
+
+Neighbors are the cells that share an edge or a corner: eight of them, or seven where three cube
+faces meet. Counting neighbors means two friends a street apart across a cell edge still match,
+at the price of matching up to about two cells away.
+
+### When to notify
+
+Notifications follow episodes, tracked per friend:
+
+- A match notifies when it is finer than anything already notified in the current episode.
+  The first match of an episode always notifies.
+- Repeated matches at the same or a coarser level do not notify, but they keep the episode
+  alive.
+- An episode ends after 24 hours without any match. A friend who stays in your country is
+  announced once, not on every refresh.
+
+After notifying, send a notified record to our own key. A device that receives one treats it
+as a notification it showed itself, unless the record is older than its current episode. Two
+devices that are both online can still occasionally notify for the same match.
+
+## Relay requirements
+
+The relay holds ciphertext only, but it must not hand that ciphertext to anyone who asks:
+
+- Kind 1059 events are served only to the key in their `p` tag, after NIP-42 AUTH. Kind 4 events
+  are served only to their `p` key or their author. The operator may also let its own services,
+  such as a push service, read them; those learn what the relay learns.
+- A REQ that names these kinds without AUTH is answered with `CLOSED` and an `auth-required:`
+  reason, which is what prompts clients to authenticate. A REQ without a `kinds` filter
+  returns only the events the client may read.
+- Kind 1059 events are accepted without AUTH, so that senders can publish anonymously. A gift
+  wrap that does not name exactly one `p` is refused.
+- Negentropy sync (NEG-OPEN) must exclude these kinds.
+- NIP-40: expired events are rejected on arrival, hidden from reads and deleted by a periodic sweep.
+- Posting should be rate-limited, for example per IP at the relay's proxy. Anyone can send wraps
+  to any key, and the receiver has to open each one.
+- NIP-11 lists 59.
+
+## What each party learns
+
+| Party | Learns | Does not learn |
+| --- | --- | --- |
+| The relay | That a key receives wraps, how many, roughly when (within two days), and the IP addresses that send and fetch them | Senders, kinds, levels, areas |
+| The API | Who asked for whose mutual list, which is public chain data | Anything about areas or settings |
+| A friend | Your area at the level you chose for them, while it is fresh | Anything finer, or your other friends |
+| Apple, Google, Expo | Nothing from this protocol, which uses no push and no geocoding | Areas, friends |
+
+## Constants
+
+| Constant | Value |
+| --- | --- |
+| Card lifetime | 12 h |
+| Resend an unchanged area after | 6 h |
+| Own area matches for | 12 h |
+| A finer area holds against a coarser fix for | 1 h |
+| Episode ends after no match for | 24 h |
+| Settings lifetime / resend after | 90 days / 45 days |
+| Notified record lifetime | 7 days |
+| Clock skew tolerated | 1 h |
+| Seal and wrap backdating | 0 to 2 days |
+| Rumor size | 512 bytes (settings: multiples of 512) |
+| Accuracy limits | 1,000 m for neighborhood, 20,000 m for city |
+
+## Test vectors
+
+[`vectors.json`](/specs/nearby/v1/vectors.json) is generated by the mobile implementation.
+Every value is deterministic except signatures, which change when the file is regenerated
+(BIP-340 auxiliary randomness). Each section pairs inputs with the expected output:
+
+| Section | Checks |
+| --- | --- |
+| `constants`, `keys` | The values above, and the secret and public keys the other sections use |
+| `cells` | Coordinates to city and neighborhood tokens, with sorted neighbor lists. Cross-checked with s2sphere |
+| `cell_tokens` | Which strings are valid tokens at a level |
+| `precision`, `cut` | Accuracy to level, and cutting an area to a level |
+| `encode` | Payloads to exact 512-byte rumors, ids included |
+| `parse` | Payload strings to `ok`, `invalid`, `unsupported` or `expired` |
+| `seal` | A seal with a fixed nonce and timestamp: exact id and content |
+| `unwrap` | Complete wraps, with the recipient's secret key, to a message or a failure name |
+| `seq`, `publish`, `sharing` | Seq allocation, the send decision, per-friend cards and withdrawals |
+| `match`, `episodes` | Match levels, and notification sequences step by step |
+
+## Related
+
+- [Chat](/social/chat): the same Nostr key, linked to your address.
+- [AddressLink](/identity/address-link): `get_link` and the `nostr` provider.
+- [NIP-59: gift wrap](https://github.com/nostr-protocol/nips/blob/master/59.md),
+  [NIP-44: encrypted payloads](https://github.com/nostr-protocol/nips/blob/master/44.md) and
+  [NIP-40: expiration](https://github.com/nostr-protocol/nips/blob/master/40.md).
+- [S2 geometry](https://s2geometry.io/devguide/s2cell_hierarchy): the cell hierarchy behind
+  `city` and `neighborhood`.
